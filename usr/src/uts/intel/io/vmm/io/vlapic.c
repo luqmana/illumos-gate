@@ -151,7 +151,7 @@ vlapic_get_id_for_mode(const struct vlapic *vlapic, bool x2mode)
 	if (x2mode)
 		return (vlapic->vcpuid);
 	else
-		return (vlapic->vcpuid << 24);
+		return ((uint32_t)(vlapic->vcpuid & 0xff) << 24);
 }
 
 static __inline uint32_t
@@ -961,97 +961,134 @@ vlapic_icrtmr_write_handler(struct vlapic *vlapic)
 }
 
 /*
- * This function populates 'dmask' with the set of vcpus that match the
- * addressing specified by the (dest, phys, lowprio) tuple.
+ * Returns whether the given logical destination matches this APIC.
  *
- * 'x2apic_dest' specifies whether 'dest' is interpreted as x2APIC (32-bit)
- * or xAPIC (8-bit) destination field.
+ * The MDA (dest) is interpreted according to the APIC's own mode.  An x2APIC
+ * treats a legacy (IOAPIC/MSI) destination as a zero-extended x2APIC ID (which
+ * may carry more than 8 bits when a guest supports Extended Destination IDs;
+ * see lapic_intr_msi()).
+ */
+static bool
+vlapic_ldest_match(const struct vlapic *vlapic, uint32_t dest)
+{
+	const uint32_t ldr = vlapic->apic_page->ldr;
+	const bool x2mode = vlapic_x2mode(vlapic);
+	/* Cluster model is implied for x2APIC */
+	const uint32_t dmodel = x2mode ?
+	    APIC_DFR_MODEL_CLUSTER :
+	    (vlapic->apic_page->dfr & APIC_DFR_MODEL_MASK);
+
+	uint32_t ldest, mda_ldest;
+	if (dmodel == APIC_DFR_MODEL_FLAT) {
+		/*
+		 * In the "Flat Model" the MDA is interpreted as an 8-bit wide
+		 * bitmask. This model is only available in the xAPIC mode.
+		 */
+		ldest = ldr >> 24;
+		mda_ldest = dest & 0xff;
+	} else if (dmodel == APIC_DFR_MODEL_CLUSTER) {
+		/*
+		 * In the "Cluster Model" the MDA is used to identify a
+		 * specific cluster and a set of APICs in that cluster.
+		 */
+		uint32_t cluster, mda_cluster;
+		if (x2mode) {
+			cluster = ldr >> 16;
+			ldest = ldr & 0xffff;
+			mda_cluster = dest >> 16;
+			mda_ldest = dest & 0xffff;
+		} else {
+			cluster = ldr >> 28;
+			ldest = (ldr >> 24) & 0xf;
+			mda_cluster = (dest >> 4) & 0xf;
+			mda_ldest = dest & 0xf;
+		}
+		if (cluster != mda_cluster)
+			return (false);
+	} else {
+		/* Guest has configured a bad logical model for this vcpu. */
+		return (false);
+	}
+
+	return ((mda_ldest & ldest) != 0);
+}
+
+/*
+ * This function populates 'dmask' with the set of vcpus that match the
+ * addressing specified by the (dest, phys, lowprio) tuple.  With 'lowprio',
+ * at most one of the matching vcpus is selected.
+ *
+ * 'x2apic_bcast' specifies whether 'dest' is an x2APIC (32-bit) destination,
+ * for which 0xffffffff is a broadcast, or a legacy (non-x2APIC) one, for which
+ * 0xff is a broadcast to APICs in xAPIC mode.  Otherwise, 'dest' is
+ * interpreted according to each target APIC's own mode.
  */
 void
 vlapic_calcdest(struct vm *vm, vcpuset_t *dmask, uint32_t dest, bool phys,
-    bool lowprio, bool x2apic_dest)
+    bool lowprio, bool x2apic_bcast)
 {
 	vcpuset_t amask;
 	int vcpuid;
 
-	if ((x2apic_dest && dest == 0xffffffff) ||
-	    (!x2apic_dest && dest == 0xff)) {
+	amask = vm_active_cpus(vm);
+
+	if (x2apic_bcast && dest == 0xffffffff) {
 		/*
 		 * Broadcast in both logical and physical modes.
 		 */
-		*dmask = vm_active_cpus(vm);
+		*dmask = amask;
+		if (lowprio && (vcpuid = vcpuset_find(dmask, 0)) != -1)
+			vcpuset_only(dmask, vcpuid);
 		return;
 	}
 
-	amask = vm_active_cpus(vm);
-	if (phys) {
+	/*
+	 * A legacy destination of 0xff (from an IOAPIC or MSI with no extended
+	 * destination bits, or an IPI from an APIC in xAPIC mode) is a
+	 * broadcast only to APICs in xAPIC mode.
+	 *
+	 * Unlike real hardware though, we support delivering interrupts to
+	 * APIC IDs 255+ in x2APIC mode without interrupt remapping by way of
+	 * Extended Destination IDs.  In that case, 0xff may represent a dest
+	 * of physical APIC ID 255 or logical cluster 0, members 0-7.
+	 */
+	const bool legacy_bcast = !x2apic_bcast && dest == 0xff;
+
+	vcpuset_zero(dmask);
+	if (phys && !legacy_bcast) {
 		/*
 		 * Physical mode: destination is APIC ID.
 		 */
-		vcpuset_zero(dmask);
 		vcpuid = vm_apicid2vcpuid(vm, dest);
 		if (vcpuid >= 0 && vcpuid < vm_get_maxcpus(vm) &&
 		    vcpuset_isset(&amask, vcpuid)) {
 			vcpuset_add(dmask, vcpuid);
 		}
-	} else {
-		/*
-		 * Logical mode: match each APIC that has a bit set
-		 * in its LDR that matches a bit in the ldest.
-		 */
-		const uint32_t mda_cluster_id =
-		    x2apic_dest ? (dest >> 16) : ((dest >> 4) & 0xf);
-		const uint32_t mda_cluster_ldest =
-		    x2apic_dest ? (dest & 0xffff) : (dest & 0xf);
-		vcpuset_zero(dmask);
-		for (vcpuid = vcpuset_find(&amask, 0); vcpuid != -1;
-		    vcpuid = vcpuset_find(&amask, vcpuid + 1)) {
-			struct vlapic *vlapic = vm_lapic(vm_vcpu(vm, vcpuid));
-			const uint32_t ldr = vlapic->apic_page->ldr;
-			/* Cluster model is implied for x2APIC */
-			const uint32_t dmodel = vlapic_x2mode(vlapic) ?
-			    APIC_DFR_MODEL_CLUSTER :
-			    (vlapic->apic_page->dfr & APIC_DFR_MODEL_MASK);
+		return;
+	}
 
-			uint32_t ldest, mda_ldest;
-			if (dmodel == APIC_DFR_MODEL_FLAT) {
-				/*
-				 * In the "Flat Model" the MDA is interpreted as
-				 * an 8-bit wide bitmask. This model is only
-				 * available in the xAPIC mode.
-				 */
-				ldest = ldr >> 24;
-				mda_ldest = dest & 0xff;
-			} else if (dmodel == APIC_DFR_MODEL_CLUSTER) {
-				/*
-				 * In the "Cluster Model" the MDA is used to
-				 * identify a specific cluster and a set of
-				 * APICs in that cluster.
-				 */
-				uint32_t cluster;
-				if (vlapic_x2mode(vlapic)) {
-					cluster = ldr >> 16;
-					ldest = ldr & 0xffff;
-				} else {
-					cluster = ldr >> 28;
-					ldest = (ldr >> 24) & 0xf;
-				}
-				if (cluster != mda_cluster_id)
-					continue;
-				mda_ldest = mda_cluster_ldest;
-			} else {
-				/*
-				 * Guest has configured a bad logical
-				 * model for this vcpu - skip it.
-				 */
-				continue;
-			}
+	/*
+	 * Logical mode, or a legacy broadcast in either mode: check each APIC
+	 * individually.  In logical mode, an APIC matches if its LDR has a bit
+	 * set that matches a bit in the ldest.
+	 */
+	for (vcpuid = vcpuset_find(&amask, 0); vcpuid != -1;
+	    vcpuid = vcpuset_find(&amask, vcpuid + 1)) {
+		const struct vlapic *vlapic = vm_lapic(vm_vcpu(vm, vcpuid));
+		bool match;
 
-			if ((mda_ldest & ldest) != 0) {
-				vcpuset_add(dmask, vcpuid);
-				if (lowprio)
-					break;
-			}
+		if (legacy_bcast && !vlapic_x2mode(vlapic)) {
+			match = true;
+		} else if (phys) {
+			match = vcpuid == vm_apicid2vcpuid(vm, dest);
+		} else {
+			match = vlapic_ldest_match(vlapic, dest);
+		}
+
+		if (match) {
+			vcpuset_add(dmask, vcpuid);
+			if (lowprio)
+				break;
 		}
 	}
 }
@@ -1881,9 +1918,22 @@ vlapic_deliver_intr(struct vm *vm, bool level, uint32_t dest, bool phys,
 	lowprio = (delmode == IOART_DELLOPRI);
 
 	/*
+	 * Lowest priority delivery to the physical broadcast destination has
+	 * no well-defined target (an MSI may not even use that combination
+	 * with the redirection hint set).  Instead, we'll treat it as Fixed
+	 * delivering it to every vcpu the broadcast reaches rather than just
+	 * one of them.
+	 */
+	if (lowprio && phys && dest == 0xff) {
+		lowprio = false;
+	}
+
+	/*
 	 * We don't provide any virtual interrupt redirection hardware so
-	 * all interrupts originating from the ioapic or MSI specify the
-	 * 'dest' in the legacy xAPIC format.
+	 * all interrupts originating from the ioapic or MSI will typically
+	 * specify the 'dest' in the legacy xAPIC format.  But a guest may
+	 * specify a destination with more than 8 bits (see lapic_intr_msi())
+	 * to address APIC IDs above 255 without interrupt remapping.
 	 */
 	vlapic_calcdest(vm, &dmask, dest, phys, lowprio, false);
 

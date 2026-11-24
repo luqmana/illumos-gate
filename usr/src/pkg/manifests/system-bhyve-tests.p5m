@@ -54,6 +54,7 @@ file path=opt/bhyve-tests/tests/kdev/vatpit_freq mode=0555
 file path=opt/bhyve-tests/tests/kdev/vhpet_freq mode=0555
 file path=opt/bhyve-tests/tests/kdev/vlapic_freq mode=0555
 file path=opt/bhyve-tests/tests/kdev/vlapic_freq_periodic mode=0555
+file path=opt/bhyve-tests/tests/kdev/vlapic_intr_dest mode=0555
 file path=opt/bhyve-tests/tests/kdev/vlapic_mmio_access mode=0555
 file path=opt/bhyve-tests/tests/kdev/vlapic_msr_access mode=0555
 file path=opt/bhyve-tests/tests/kdev/vlapic_x2apic_mode mode=0555

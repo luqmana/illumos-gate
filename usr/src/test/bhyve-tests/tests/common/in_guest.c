@@ -460,8 +460,8 @@ test_setup_vcpu(struct vcpu *vcpu, uint64_t rip, uint64_t rsp)
 	int err;
 
 	err = vm_activate_cpu(vcpu);
-	if (err != 0 && err != EBUSY) {
-		return (err);
+	if (err != 0 && errno != EBUSY) {
+		return (errno);
 	}
 
 	/*

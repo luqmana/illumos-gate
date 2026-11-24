@@ -43,7 +43,7 @@
  */
 
 #include <sys/cdefs.h>
-
+#include <sys/bitext.h>
 #include <sys/param.h>
 #include <sys/systm.h>
 
@@ -126,8 +126,27 @@ lapic_intr_msi(struct vm *vm, uint64_t addr, uint64_t msg)
 	 * Certain kinds of interrupt broadcasts (physical or logical-clustered
 	 * for destination 0xff) are prohibited when the redirection hint bit is
 	 * set for a given message.  Those edge cases are ignored for now.
+	 *
+	 * Even with x2APIC, an MSI address has traditionally encoded the
+	 * destination APIC ID with just 8 bits (19:12).  Rather, one must use
+	 * Interrupt Remapping to support APIC IDs above 255 via an IOMMU,
+	 * along with a new MSI message format: instead of encoding an ID,
+	 * there's an index into a remapping table that can express the full
+	 * 32-bit x2APIC ID.
+	 *
+	 * With hypervisor support, a compatible guest can make use of existing
+	 * reserved bits in the MSI address to encode a 15-bit Extended
+	 * Destination ID without requiring an IOMMU:
+	 *
+	 *   DestID[14:0] = Addr[19:12] | (Addr[11:5] << 8)
+	 *
+	 * This is supported across KVM, Hyper-V and Xen with a variety of
+	 * guests.
+	 *
+	 * http://david.woodhou.se/ExtDestId.pdf
 	 */
-	dest = (addr >> 12) & 0xff;
+	dest = bitx32(addr, 19, 12);
+	dest |= bitx32(addr, 11, 5) << 8;
 	phys = (addr & MSI_X86_ADDR_LOG) == 0;
 	delmode = msg & APIC_DELMODE_MASK;
 	vec = msg & 0xff;
